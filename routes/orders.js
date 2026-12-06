@@ -1,4 +1,5 @@
 const express = require("express");
+const fs = require("fs");
 const path = require("path");
 const mongoose = require("mongoose");
 const PDFDocument = require("pdfkit");
@@ -16,16 +17,107 @@ router.use(protect);
 // invoices. Lives at public/assets/Cozy-Yards.png in this project.
 const LOGO_PATH = path.join(__dirname, "../public/assets/Cozy-Yards.png");
 
+// Bengali font (covers Bengali + Latin). Download "Hind Siliguri" from
+// Google Fonts and put these two files in backend/public/fonts/
+const FONT_DIR = path.join(__dirname, "../public/fonts");
+const findFont = (re) => {
+  try {
+    const f = fs.readdirSync(FONT_DIR).find((n) => re.test(n));
+    return f ? path.join(FONT_DIR, f) : null;
+  } catch {
+    return null; // folder doesn't exist
+  }
+};
+const BN_REG = findFont(/regular\.(ttf|otf)$/i);
+const BN_BOLD = findFont(/bold\.(ttf|otf)$/i) || BN_REG;
+const BN_FONTS_READY = !!(BN_REG && BN_BOLD);
+if (!BN_FONTS_READY) {
+  console.warn(
+    `[invoice] Bangla fonts not found in ${FONT_DIR} - Bangla text will not render.`,
+  );
+}
+
+const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
+const toBnDigits = (s) => String(s).replace(/\d/g, (d) => BN_DIGITS[d]);
+const hasBengali = (s) => /[\u0980-\u09FF]/.test(s);
+
+// Note formatting: text wrapped in **double stars** is printed bold + green,
+// and these phrases are highlighted automatically even without the stars.
+const AUTO_HIGHLIGHT =
+  /(free\s+delivery|free\s+shipping|ফ্রি\s+ডেলিভারি|ফ্রি\s+শিপিং)/gi;
+function parseNote(text) {
+  const segs = [];
+  text.split(/\*\*([^*]+)\*\*/).forEach((part, i) => {
+    if (!part) return;
+    if (i % 2 === 1) {
+      segs.push({ text: part, bold: true });
+      return;
+    }
+    part.split(AUTO_HIGHLIGHT).forEach((p, j) => {
+      if (p) segs.push({ text: p, bold: j % 2 === 1 });
+    });
+  });
+  return segs;
+}
+
+const INVOICE_LABELS = {
+  en: {
+    invoice: "INVOICE",
+    invoiceTo: "INVOICE TO",
+    phone: "P :",
+    email: "E :",
+    address: "A :",
+    invoiceNo: "Invoice No :",
+    date: "Date :",
+    coupon: "Coupon Code :",
+    sl: "SL",
+    item: "ITEM DESCRIPTION",
+    price: "PRICE",
+    qty: "QTY",
+    total: "TOTAL",
+    subTotal: "Sub Total",
+    discount: "Discount",
+    delivery: "Delivery",
+    grandTotal: "Grand Total",
+    note: "NOTE",
+    thanks: "Thank you for shopping with Cozy Yards!",
+    touch: "Get in Touch",
+  },
+  bn: {
+    invoice: "ইনভয়েস",
+    invoiceTo: "গ্রাহকের তথ্য",
+    phone: "ফোন :",
+    email: "ইমেইল :",
+    address: "ঠিকানা :",
+    invoiceNo: "ইনভয়েস নং :",
+    date: "তারিখ :",
+    coupon: "কুপন কোড :",
+    sl: "ক্র.",
+    item: "পণ্যের বিবরণ",
+    price: "মূল্য",
+    qty: "পরিমাণ",
+    total: "মোট",
+    subTotal: "সাব টোটাল",
+    discount: "ছাড়",
+    delivery: "ডেলিভারি",
+    grandTotal: "সর্বমোট",
+    note: "নোট",
+    thanks: "কোজি ইয়ার্ডস থেকে কেনাকাটার জন্য ধন্যবাদ!",
+    touch: "যোগাযোগ করুন",
+  },
+};
+
 function computePaymentStatus(total, paid) {
   if (paid <= 0) return "UNPAID";
   if (paid >= total) return "PAID";
   return "PARTIAL";
 }
 
-function money(n) {
-  return `Tk ${Number(n || 0).toLocaleString("en-BD", {
+function money(n, lang = "en") {
+  const s = Number(n || 0).toLocaleString("en-BD", {
     maximumFractionDigits: 2,
-  })}`;
+  });
+  return lang === "bn" ? `৳${toBnDigits(s)}` : `Tk ${s}`;
 }
 
 async function releaseOrderStock(order, note) {
@@ -214,19 +306,43 @@ router.get("/:id", async (req, res, next) => {
 });
 
 // Invoice PDF for an order, downloadable/sendable to the customer.
-// The customer's customerCode is shown as a "Coupon Code" on the invoice,
-// per how this shop wants it presented — but only when explicitly asked
-// for via ?showCoupon=true. It's off by default, since most invoices
-// shouldn't carry it.
+// Query params:
+//   showCoupon=true  -> show the customer's customerCode as "Coupon Code"
+//   lang=bn|en       -> invoice language (default en)
+//   note=...         -> optional free-text note printed on the invoice
 router.get("/:id/invoice", async (req, res, next) => {
   try {
     const includeCoupon = req.query.showCoupon === "true";
+    const lang = req.query.lang === "bn" ? "bn" : "en";
+    const L = INVOICE_LABELS[lang];
+    const note = (req.query.note || "").toString().trim().slice(0, 500);
 
     const order = await Order.findById(req.params.id)
       .populate("customer")
       .populate("items.product", "modelName watchName sku")
       .populate("items.inventoryItem", "inventoryCode");
     if (!order) return res.status(404).json({ message: "Order not found" });
+
+    // The note on the invoice = the note saved on the order itself (order
+    // form) plus the optional extra note typed when downloading.
+    const noteText = [order.notes, note]
+      .map((x) => (x || "").toString().trim())
+      .filter(Boolean)
+      .join("\n\n")
+      // Emoji / pictographs aren't in either font and print as garbage
+      .replace(
+        /[\u{1F000}-\u{1FFFF}\u{2190}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE00}-\u{FE0F}\u{200D}\u{E0000}-\u{E007F}]/gu,
+        "",
+      )
+      .replace(/[ \t]+\n/g, "\n")
+      .trim();
+
+    const needsBengali = lang === "bn" || hasBengali(noteText);
+    if (needsBengali && !BN_FONTS_READY) {
+      return res.status(500).json({
+        message: `Bangla font missing. Put HindSiliguri-Regular.ttf and HindSiliguri-Bold.ttf in ${FONT_DIR}`,
+      });
+    }
 
     const c = order.customer || {};
 
@@ -237,6 +353,10 @@ router.get("/:id/invoice", async (req, res, next) => {
     );
 
     const doc = new PDFDocument({ size: "A4", margin: 0 });
+    if (BN_FONTS_READY) {
+      doc.registerFont("Bn", BN_REG);
+      doc.registerFont("Bn-Bold", BN_BOLD);
+    }
     doc.pipe(res);
 
     const PAGE_W = doc.page.width;
@@ -249,6 +369,33 @@ router.get("/:id/invoice", async (req, res, next) => {
     const LINE = "#e2e8f0";
     const CX = 40; // left/right content margin
     const CW = PAGE_W - CX * 2;
+
+    // Picks Hind Siliguri for any text containing Bengali characters,
+    // otherwise keeps the original Helvetica look.
+    const pickFont = (s, bold) =>
+      hasBengali(s) && BN_FONTS_READY
+        ? bold
+          ? "Bn-Bold"
+          : "Bn"
+        : bold
+          ? "Helvetica-Bold"
+          : "Helvetica";
+
+    // Letter-spacing breaks Bengali shaping, so only use it for Latin text.
+    const spacing = (s, v) => (hasBengali(s) ? 0 : v);
+
+    // Draw text with automatic font selection.
+    const T = (text, x, y, o = {}) => {
+      const { bold = false, size = 9, color = INK, ...opts } = o;
+      const s = String(text ?? "");
+      doc.font(pickFont(s, bold)).fontSize(size).fillColor(color);
+      doc.text(s, x, y, opts);
+    };
+
+    const digits = (s) => (lang === "bn" ? toBnDigits(s) : String(s));
+    const m = (n) => money(n, lang);
+    const fmtDate = (d) =>
+      new Date(d).toLocaleDateString(lang === "bn" ? "bn-BD" : undefined);
 
     // Background watermark, drawn first so everything else sits on top.
     drawWatermark(doc);
@@ -271,11 +418,11 @@ router.get("/:id/invoice", async (req, res, next) => {
     });
     doc.restore();
 
-    doc
-      .fillColor("#ffffff")
-      .font("Helvetica-Bold")
-      .fontSize(30)
-      .text("INVOICE", CX, 55);
+    T(L.invoice, CX, lang === "bn" ? 48 : 55, {
+      bold: true,
+      size: 30,
+      color: "#ffffff",
+    });
     doc.rect(CX + 2, 96, 46, 3).fill("#ffffff");
 
     // ---- Logo + tagline, top right ----
@@ -294,9 +441,7 @@ router.get("/:id/invoice", async (req, res, next) => {
           align: "right",
         });
     }
-    // Tagline as a small rounded chip right under the logo — a plain gray
-    // letter-spaced line read as an afterthought next to the logo mark, so
-    // this gives it its own bit of visual weight instead.
+    // Tagline as a small rounded chip right under the logo.
     const tagline = "QUALITY AT YOUR DOORSTEP";
     doc.font("Helvetica-Bold").fontSize(7.5);
     const tagTextW = doc.widthOfString(tagline, { characterSpacing: 1 });
@@ -316,10 +461,10 @@ router.get("/:id/invoice", async (req, res, next) => {
 
     // ---- Invoice To / Invoice No & Date — one shadowed info card ----
     const billLines = [
-      c.phone && `P : ${c.phone}`,
-      c.email && `E : ${c.email}`,
+      c.phone && `${L.phone} ${c.phone}`,
+      c.email && `${L.email} ${c.email}`,
       (c.address || c.district || c.city) &&
-        `A : ${[c.address, c.district, c.city].filter(Boolean).join(", ")}`,
+        `${L.address} ${[c.address, c.district, c.city].filter(Boolean).join(", ")}`,
     ].filter(Boolean);
     const infoRowCount = 2 + (includeCoupon ? 1 : 0);
     const leftBlockH = 16 + 16 + billLines.length * 13;
@@ -331,42 +476,35 @@ router.get("/:id/invoice", async (req, res, next) => {
     doc.rect(CX, panelTop, 4, panelH).fill(BRAND);
 
     let y = panelTop + 20;
-    doc
-      .fillColor(INK)
-      .font("Helvetica-Bold")
-      .fontSize(10.5)
-      .text("INVOICE TO", CX + 22, y, { characterSpacing: 0.5 });
+    T(L.invoiceTo, CX + 22, y, {
+      bold: true,
+      size: 10.5,
+      characterSpacing: spacing(L.invoiceTo, 0.5),
+    });
     y += 16;
-    doc
-      .font("Helvetica-Bold")
-      .fontSize(12)
-      .fillColor(INK)
-      .text(c.name || "-", CX + 22, y);
+    T(c.name || "-", CX + 22, y, { bold: true, size: 12 });
     y += 16;
-    doc.font("Helvetica").fontSize(9).fillColor(MUTED);
     billLines.forEach((line) => {
-      doc.text(line, CX + 22, y, { width: 260 });
+      T(line, CX + 22, y, { size: 9, color: MUTED, width: 260 });
       y += 13;
     });
 
     const RX = PAGE_W - CX - 220;
     let ry = panelTop + 20;
     const infoRow = (label, value) => {
-      doc.font("Helvetica").fontSize(9).fillColor(MUTED).text(label, RX, ry);
-      doc
-        .font("Helvetica-Bold")
-        .fontSize(9)
-        .fillColor(INK)
-        .text(value, RX + 75, ry, { width: 145, align: "right" });
+      T(label, RX, ry, { size: 9, color: MUTED });
+      T(value, RX + 75, ry, {
+        bold: true,
+        size: 9,
+        width: 145,
+        align: "right",
+      });
       ry += 15;
     };
-    infoRow("Invoice No :", order.orderNumber);
-    infoRow(
-      "Date :",
-      new Date(order.orderDate || order.createdAt).toLocaleDateString(),
-    );
+    infoRow(L.invoiceNo, digits(order.orderNumber));
+    infoRow(L.date, fmtDate(order.orderDate || order.createdAt));
     if (includeCoupon) {
-      infoRow("Coupon Code :", c.customerCode || "-");
+      infoRow(L.coupon, c.customerCode || "-");
     }
 
     y = panelTop + panelH + 25;
@@ -380,14 +518,16 @@ router.get("/:id/invoice", async (req, res, next) => {
       total: CX + CW - 70,
     };
     doc.rect(CX, y, CW, 28).fill(BRAND);
-    doc.fillColor("#ffffff").font("Helvetica-Bold").fontSize(8.5);
-    doc.text("SL", cols.sl + 12, y + 10);
-    doc.text("ITEM DESCRIPTION", cols.item, y + 10, {
-      characterSpacing: 0.3,
+    const hdr = { bold: true, size: 8.5, color: "#ffffff" };
+    T(L.sl, cols.sl + 12, y + 10, hdr);
+    T(L.item, cols.item, y + 10, {
+      ...hdr,
+      characterSpacing: spacing(L.item, 0.3),
     });
-    doc.text("PRICE", cols.price, y + 10, { width: 60, align: "right" });
-    doc.text("QTY", cols.qty, y + 10, { width: 30, align: "right" });
-    doc.text("TOTAL", cols.total, y + 10, {
+    T(L.price, cols.price, y + 10, { ...hdr, width: 60, align: "right" });
+    T(L.qty, cols.qty, y + 10, { ...hdr, width: 30, align: "right" });
+    T(L.total, cols.total, y + 10, {
+      ...hdr,
       width: CX + CW - cols.total - 12,
       align: "right",
     });
@@ -420,15 +560,11 @@ router.get("/:id/invoice", async (req, res, next) => {
       if (sl % 2 === 0) {
         doc.rect(CX, y, CW, rowH).fill(BRAND_LIGHT);
       }
-      doc.font("Helvetica").fontSize(9).fillColor(INK);
-      doc.text(String(sl).padStart(2, "0"), cols.sl + 12, y + 10);
-      doc.text(name, cols.item, y + 10, { width: cols.price - cols.item - 10 });
-      doc.text(money(unitPrice), cols.price, y + 10, {
-        width: 60,
-        align: "right",
-      });
-      doc.text(String(qty), cols.qty, y + 10, { width: 30, align: "right" });
-      doc.text(money(unitPrice * qty), cols.total, y + 10, {
+      T(digits(String(sl).padStart(2, "0")), cols.sl + 12, y + 10);
+      T(name, cols.item, y + 10, { width: cols.price - cols.item - 10 });
+      T(m(unitPrice), cols.price, y + 10, { width: 60, align: "right" });
+      T(digits(qty), cols.qty, y + 10, { width: 30, align: "right" });
+      T(m(unitPrice * qty), cols.total, y + 10, {
         width: CX + CW - cols.total - 12,
         align: "right",
       });
@@ -454,42 +590,121 @@ router.get("/:id/invoice", async (req, res, next) => {
     const labelX = cardX + 20;
     const valueW = cardW - 40;
     const totalRow = (label, value) => {
-      doc
-        .font("Helvetica")
-        .fontSize(9.5)
-        .fillColor(MUTED)
-        .text(label, labelX, ty);
-      doc
-        .font("Helvetica-Bold")
-        .fontSize(9.5)
-        .fillColor(INK)
-        .text(value, labelX, ty, { width: valueW, align: "right" });
+      T(label, labelX, ty, { size: 9.5, color: MUTED });
+      T(value, labelX, ty, {
+        bold: true,
+        size: 9.5,
+        width: valueW,
+        align: "right",
+      });
       ty += 18;
     };
-    totalRow("Sub Total", money(order.subtotal));
-    totalRow("Discount", `- ${money(order.discount)}`);
-    totalRow("Delivery", `+ ${money(order.deliveryCharge)}`);
+    totalRow(L.subTotal, m(order.subtotal));
+    totalRow(L.discount, `- ${m(order.discount)}`);
+    totalRow(L.delivery, `+ ${m(order.deliveryCharge)}`);
 
     const barY = y + cardH + 10;
     doc.roundedRect(cardX, barY, cardW, 34, 10).fill(BRAND);
-    doc
-      .fillColor("#ffffff")
-      .font("Helvetica-Bold")
-      .fontSize(12)
-      .text("Grand Total", labelX, barY + 11);
-    doc.fontSize(13).text(money(order.totalAmount), labelX, barY + 11, {
+    T(L.grandTotal, labelX, barY + 10, {
+      bold: true,
+      size: 12,
+      color: "#ffffff",
+    });
+    T(m(order.totalAmount), labelX, barY + 10, {
+      bold: true,
+      size: 13,
+      color: "#ffffff",
       width: valueW,
       align: "right",
     });
 
-    // ---- Footer: diagonal brand banner with circle accents + accent strip ----
-    doc
-      .font("Helvetica-Oblique")
-      .fontSize(9)
-      .fillColor(MUTED)
-      .text("Thank you for shopping with Cozy Yards!", CX, PAGE_H - 165, {
-        width: CW - 260,
+    // ---- Note: soft speech bubble left of the totals (no heading) ----
+    if (noteText) {
+      const bx = CX;
+      const bw = cardX - CX - 28;
+      const bTop = y;
+      const padX = 22;
+      const textW = bw - padX * 2;
+      const maxH = Math.max(80, PAGE_H - 185 - bTop); // keep clear of footer
+
+      const segs = parseNote(noteText);
+      const plain = segs.map((sg) => sg.text).join("");
+      // measure with the bold font when any bold is used (it's slightly wider)
+      doc
+        .font(
+          pickFont(
+            plain,
+            segs.some((sg) => sg.bold),
+          ),
+        )
+        .fontSize(9.5);
+      const textH = doc.heightOfString(plain, { width: textW, lineGap: 2 });
+      const bh = Math.min(maxH, textH + 26 + 20);
+
+      // soft shadow + bubble body
+      withAlpha(doc, 0.06, () => {
+        doc.roundedRect(bx + 3, bTop + 4, bw, bh, 16).fill("#000000");
       });
+      doc.roundedRect(bx, bTop, bw, bh, 16).fill(BRAND_LIGHT);
+
+      // speech-bubble tail, bottom-left
+      doc
+        .polygon(
+          [bx + 26, bTop + bh - 0.5],
+          [bx + 48, bTop + bh - 0.5],
+          [bx + 20, bTop + bh + 14],
+        )
+        .fill(BRAND_LIGHT);
+
+      // dashed inner outline
+      doc.save();
+      doc
+        .roundedRect(bx + 6, bTop + 6, bw - 12, bh - 12, 12)
+        .lineWidth(0.8)
+        .dash(3, { space: 3 })
+        .strokeColor(BRAND)
+        .strokeOpacity(0.35)
+        .stroke();
+      doc.restore();
+
+      // big faded opening quote mark
+      withAlpha(doc, 0.22, () => {
+        doc
+          .font("Helvetica-Bold")
+          .fontSize(54)
+          .fillColor(BRAND)
+          .text("\u201C", bx + 14, bTop - 2, { lineBreak: false });
+      });
+
+      // inline rich text: normal segments in dark green, highlights bold green
+      doc.save();
+      doc.rect(bx, bTop, bw, bh).clip(); // never spill outside the bubble
+      segs.forEach((sg, i) => {
+        const last = i === segs.length - 1;
+        doc
+          .font(pickFont(sg.text, sg.bold))
+          .fontSize(sg.bold ? 10 : 9.5)
+          .fillColor(sg.bold ? BRAND : BRAND_DARK);
+        if (i === 0) {
+          doc.text(sg.text, bx + padX, bTop + 26, {
+            width: textW,
+            lineGap: 2,
+            continued: !last,
+          });
+        } else {
+          doc.text(sg.text, { continued: !last, lineGap: 2 });
+        }
+      });
+      doc.restore();
+    }
+
+    // ---- Footer: diagonal brand banner with circle accents + accent strip ----
+    T(L.thanks, CX, PAGE_H - 165, {
+      size: 9,
+      color: MUTED,
+      width: CW - 260,
+      oblique: true,
+    });
 
     const footerH = 155;
     const footPts = [
@@ -509,18 +724,21 @@ router.get("/:id/invoice", async (req, res, next) => {
     });
     doc.restore();
 
-    doc
-      .fillColor("#ffffff")
-      .font("Helvetica-Bold")
-      .fontSize(12)
-      .text("Get in Touch", PAGE_W - 260, PAGE_H - footerH + 28, {
+    T(L.touch, PAGE_W - 260, PAGE_H - footerH + 28, {
+      bold: true,
+      size: 12,
+      color: "#ffffff",
+      width: 220,
+      align: "right",
+    });
+    let fy = PAGE_H - footerH + 52;
+    ["01798982335", "01309083807", "cozyyards.com"].forEach((line) => {
+      T(digits(line), PAGE_W - 260, fy, {
+        size: 9.5,
+        color: "#ffffff",
         width: 220,
         align: "right",
       });
-    doc.font("Helvetica").fontSize(9.5);
-    let fy = PAGE_H - footerH + 52;
-    ["01798982335", "01309083807", "cozyyards.com"].forEach((line) => {
-      doc.text(line, PAGE_W - 260, fy, { width: 220, align: "right" });
       fy += 16;
     });
 
@@ -539,11 +757,18 @@ router.get("/:id/invoice", async (req, res, next) => {
 
     doc.end();
   } catch (err) {
-    next(err);
+    // If the PDF already started streaming, we can't send a JSON error —
+    // just close the response instead of crashing the server.
+    if (res.headersSent) {
+      console.error("Invoice generation failed mid-stream:", err);
+      res.end();
+    } else {
+      next(err);
+    }
   }
 });
 
-// backend/routes/orders.js — POST "/" (create order) — REPLACE the item-building loop with this
+// backend/routes/orders.js — POST "/" (create order)
 
 router.post("/", async (req, res, next) => {
   // Track everything reserved during this request so we can undo it
